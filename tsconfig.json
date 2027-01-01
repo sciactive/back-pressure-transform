@@ -2,15 +2,18 @@
   "extends": "@tsconfig/recommended/tsconfig.json",
 
   "compilerOptions": {
-    "target": "ES2020",
-    "moduleResolution": "node",
+    "types": ["node", "jest"],
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "noImplicitAny": true,
-    "removeComments": true,
+    "removeComments": false,
     "sourceMap": true,
+    "outDir": "dist",
     "resolveJsonModule": true,
     "rootDir": "src/",
     "declaration": true
   },
   "include": ["src/**/*"],
-  "exclude": ["node_modules", "**/*.spec.ts"]
+  "exclude": ["src/**/*.test.*"]
 }

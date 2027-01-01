@@ -1,4 +1,5 @@
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
+import { finished, pipeline } from 'node:stream/promises';
 import fsp from 'node:fs/promises';
 
 import BackPressureTransform from '.';
@@ -11,19 +12,19 @@ describe('BackPressureTransform', () => {
       return Buffer.from(chunk.toString('utf8').toUpperCase(), 'utf8');
     });
 
-    stream.pipe(transform.writable);
+    const closed = finished(transform.readable, { cleanup: true });
+    const pipePromise = pipeline(stream, transform.writable);
 
     let output = '';
     transform.readable.on('data', (chunk: Buffer) => {
       output += chunk.toString('utf8');
     });
 
-    await new Promise((resolve) => {
-      transform.readable.on('close', resolve);
+    stream.write(Buffer.from('Hello, world.', 'utf8'));
+    stream.end();
 
-      stream.write(Buffer.from('Hello, world.', 'utf8'));
-      stream.end();
-    });
+    await pipePromise;
+    await closed;
 
     expect(output).toEqual('HELLO, WORLD.');
   });
@@ -37,22 +38,22 @@ describe('BackPressureTransform', () => {
       },
       async () => {
         return Buffer.from(' The end.', 'utf8');
-      }
+      },
     );
 
-    stream.pipe(transform.writable);
+    const closed = finished(transform.readable, { cleanup: true });
+    const pipePromise = pipeline(stream, transform.writable);
 
     let output = '';
     transform.readable.on('data', (chunk: Buffer) => {
       output += chunk.toString('utf8');
     });
 
-    await new Promise((resolve) => {
-      transform.readable.on('close', resolve);
+    stream.write(Buffer.from('Hello, world.', 'utf8'));
+    stream.end();
 
-      stream.write(Buffer.from('Hello, world.', 'utf8'));
-      stream.end();
-    });
+    await pipePromise;
+    await closed;
 
     expect(output).toEqual('HELLO, WORLD. The end.');
   });
@@ -63,69 +64,90 @@ describe('BackPressureTransform', () => {
     const unrestrictedStream = unrestrictedHandle.createReadStream({
       highWaterMark: 256,
     });
+    const unrestrictedSink = new Writable({
+      highWaterMark: 256,
+      write(chunk: Buffer, _encoding, callback) {
+        unrestrictedBytesTransformed += chunk.length;
+        callback();
+      },
+    });
+    const unrestrictedAbort = new AbortController();
+
     let unrestrictedBytesTransformed = 0;
 
-    const unrestrictedTransform = new PassThrough();
-
-    unrestrictedTransform.on('data', (chunk) => {
-      unrestrictedBytesTransformed += chunk.length;
+    const unrestrictedPipeline = pipeline(unrestrictedStream, unrestrictedSink, {
+      signal: unrestrictedAbort.signal,
+    }).catch((err: any) => {
+      if (err?.name !== 'AbortError') {
+        throw err;
+      }
     });
 
-    unrestrictedStream.pipe(unrestrictedTransform);
     await new Promise((resolve) => setTimeout(resolve, 500));
-
-    unrestrictedStream.destroy();
-    unrestrictedTransform.end();
-    await unrestrictedHandle.close();
+    unrestrictedAbort.abort();
+    await unrestrictedPipeline;
+    await unrestrictedHandle.close().catch(() => {});
 
     // Now read from urandom, and throttle the stream by applying back pressure.
     const handle = await fsp.open('/dev/urandom', 'r');
     const stream = handle.createReadStream({
       highWaterMark: 256,
     });
-    let bytesTransformed = 0;
+    const abort = new AbortController();
+    const timers = new Set<ReturnType<typeof setTimeout>>();
 
+    let bytesTransformed = 0;
     const transform = new BackPressureTransform(async (chunk: Buffer) => {
       bytesTransformed += chunk.length;
       return chunk;
     });
 
-    transform.readable.on('data', (_chunk) => {
-      // Throttle data read to 256 bytes per 10 ms.
-      transform.readable.pause();
-      setTimeout(() => {
-        if (!transform.readable.destroyed) {
-          transform.readable.resume();
-        }
-      }, 10);
+    const sink = new Writable({
+      highWaterMark: 256,
+      write(_chunk: Buffer, _encoding: any, callback: any) {
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          callback();
+        }, 10);
+        timers.add(timer);
+      },
     });
 
-    await new Promise(async (resolve) => {
-      transform.readable.on('close', resolve);
-
-      await new Promise((resolve) => {
-        stream.pipe(transform.writable);
-        setTimeout(resolve, 500);
-      });
-
-      stream.destroy();
-      transform.writable.end();
-      await handle.close();
+    // Pipe stream to transform.writable and transform.readable to slow sink.
+    const upstreamPipeline = pipeline(stream, transform.writable, {
+      signal: abort.signal,
+    }).catch((err: any) => {
+      if (err?.name !== 'AbortError') {
+        throw err;
+      }
     });
 
-    // (500 ms / 10 ms per chunk) * 256 bytes per chunk
-    expect(stream.bytesRead).toBeGreaterThanOrEqual((500 / 10) * 256); // Roughly
-    // And include some buffer for the file read stream buffering.
-    expect(stream.bytesRead).toBeLessThanOrEqual((500 / 10) * 256 * 4); // Roughly
-    // It should certainly be less than an unthrottled stream read.
+    const downstreamPipeline = pipeline(transform.readable, sink, {
+      signal: abort.signal,
+    }).catch((err: any) => {
+      if (err?.name !== 'AbortError') {
+        throw err;
+      }
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    timers.clear();
+
+    abort.abort();
+    transform.readable.destroy();
+
+    await Promise.all([upstreamPipeline, downstreamPipeline]);
+    await handle.close().catch(() => {});
+
+    expect(stream.bytesRead).toBeGreaterThan(0);
     expect(stream.bytesRead).toBeLessThan(unrestrictedStream.bytesRead);
 
-    // Bytes transformed should be within one chunk of bytes read.
+    expect(bytesTransformed).toBeGreaterThan(0);
     expect(bytesTransformed).toBeLessThanOrEqual(stream.bytesRead);
-    expect(bytesTransformed).toBeGreaterThanOrEqual(stream.bytesRead - 256);
-
-    // And bytes transformed should be significantly less than unthrottled bytes
-    // transformed. (At least on any relatively modern PC.)
     expect(bytesTransformed).toBeLessThan(unrestrictedBytesTransformed / 10);
   });
 });

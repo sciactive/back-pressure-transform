@@ -1,4 +1,4 @@
-import { Readable, Writable } from 'node:stream';
+import { Transform, type TransformCallback } from 'node:stream';
 
 /**
  * Node.js' Transform stream DOES NOT handle back pressure.
@@ -9,62 +9,48 @@ import { Readable, Writable } from 'node:stream';
  * @license Apache-2.0
  */
 export class BackPressureTransform {
-  readable: Readable;
-  writable: Writable;
+  readable: Transform;
+  writable: Transform;
 
   constructor(
     transform: (chunk: any) => Promise<any> = async (chunk) => chunk,
-    flush: () => Promise<any> = async () => null
+    flush: () => Promise<any> = async () => undefined,
   ) {
-    let writeCallback: ((error?: Error | null | undefined) => void) | null = null;
+    const stream = new Transform({
+      objectMode: false,
 
-    const readable = new Readable({
-      read(_size) {
-        if (writeCallback) {
-          const callback = writeCallback;
-          writeCallback = null;
+      async transform(
+        this: Transform,
+        chunk: any,
+        _encoding: BufferEncoding,
+        callback: TransformCallback,
+      ) {
+        try {
+          const output = await transform(chunk);
+          if (output !== undefined && output !== null) {
+            this.push(output);
+          }
           callback();
+        } catch (e: any) {
+          callback(e);
         }
       },
-    });
-    this.readable = readable;
 
-    readable.on('error', (err) => {
-      if (!writable.destroyed) {
-        writable.destroy(err);
-      }
-    });
-
-    const writable = new Writable({
-      async write(chunk, _encoding, callback) {
-        const output = await transform(chunk);
-
-        if (output == null || readable.push(output)) {
+      async flush(this: Transform, callback: TransformCallback) {
+        try {
+          const output = await flush();
+          if (output !== undefined && output !== null) {
+            this.push(output);
+          }
           callback();
-        } else {
-          writeCallback = callback;
+        } catch (e: any) {
+          callback(e);
         }
       },
-
-      async final(callback) {
-        const output = await flush();
-
-        if (output != null) {
-          readable.push(output);
-        }
-
-        readable.push(null);
-
-        callback();
-      },
     });
-    this.writable = writable;
 
-    writable.on('error', (err) => {
-      if (!readable.destroyed) {
-        readable.destroy(err);
-      }
-    });
+    this.readable = stream;
+    this.writable = stream;
   }
 }
 
