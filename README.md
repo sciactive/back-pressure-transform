@@ -1,4 +1,4 @@
-# @sciactive/back-pressure-transform - Back Pressure Transform
+# Back Pressure Transform
 
 A back pressure aware Transform stream for Node.js.
 
@@ -13,7 +13,7 @@ npm i -s @sciactive/back-pressure-transform
 ```ts
 import type { Readable } from 'node:stream';
 
-import BackPressureTransform from 'back-pressure-transform';
+import { BackPressureTransform } from '@sciactive/back-pressure-transform';
 
 function getTransformedStream(stream: Readable): Readable {
   const transformedStream = new BackPressureTransform(
@@ -30,22 +30,12 @@ function getTransformedStream(stream: Readable): Readable {
       // Return any extra data to go onto the end of the stream.
 
       return Buffer.from('All done!', 'utf8');
-    }
+    },
   );
 
   stream.pipe(transformedStream.writable);
 
-  // When one errors, propagate that to the other.
-  stream.on('error', (err) => {
-    if (!transformedStream.writable.destroyed) {
-      transformedStream.writable.destroy(err);
-    }
-  });
-  transformedStream.writable.on('error', (err) => {
-    if (!stream.destroyed) {
-      stream.destroy(err);
-    }
-  });
+  // Errors are automatically propagated to the other side.
 
   return transformedStream.readable;
 }
@@ -53,7 +43,7 @@ function getTransformedStream(stream: Readable): Readable {
 
 # License
 
-Copyright 2024 SciActive Inc
+Copyright 2024-2027 SciActive Inc
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
